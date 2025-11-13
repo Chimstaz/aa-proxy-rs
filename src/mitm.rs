@@ -4,6 +4,7 @@ use openssl::ssl::{ErrorCode, Ssl, SslContextBuilder, SslFiletype, SslMethod};
 use simplelog::*;
 use std::collections::VecDeque;
 use std::fmt;
+use std::fs::File;
 use std::io::{Read, Write};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -70,6 +71,8 @@ pub struct ModifyContext {
     sensor_channel: Option<u8>,
     nav_channel: Option<u8>,
     audio_channels: Vec<u8>,
+    video_channels: Vec<u8>,
+    video_file: File,
     ev_tx: Sender<EvTaskCommand>,
 }
 
@@ -423,6 +426,73 @@ pub async fn pkt_modify_hook(
             _ => (),
         }
     }
+    if ctx.video_channels.contains(&pkt.channel)
+        && proxy_type == ProxyType::HeadUnit
+    {
+        match protos::MediaMessageId::from_i32(message_id).unwrap_or(MEDIA_MESSAGE_DATA) {
+            m @ MEDIA_MESSAGE_START => {
+                    info!(
+                        "{} <yellow>{:?}</>: start for channel: <b>{:#04x}</>",
+                        get_name(proxy_type),
+                        m,
+                        pkt.channel,
+                    );
+                    return Ok(false);
+            }
+            m @ MEDIA_MESSAGE_STOP => {
+                    info!(
+                        "{} <yellow>{:?}</>: stop for channel: <b>{:#04x}</>",
+                        get_name(proxy_type),
+                        m,
+                        pkt.channel,
+                    );
+                    return Ok(false);
+            }
+            m @ MEDIA_MESSAGE_CODEC_CONFIG => {
+                    info!(
+                        "{} <yellow>{:?}</>: codec conf for channel: <b>{:#04x}</>",
+                        get_name(proxy_type),
+                        m,
+                        pkt.channel,
+                    );
+                ctx.video_file.write_all(data);
+                ()
+            }
+            m @ MEDIA_MESSAGE_DATA => {
+                if (pkt.flags & 0x1) == 0x1 {
+                if data.len() > 12 {
+                    if data[8] != 0 && data [9] != 0 && data[10] != 0 && data[11] != 1 {
+                   // info!(
+                   //     "{} <yellow>{:?}</> ({}): no nl for chanel: <b>{:#04x}</> : {:x?}",
+                   //     get_name(proxy_type),
+                   //     m,
+                   //     message_id,
+                   //     pkt.channel,
+                   //     data,
+                   // );
+                    ctx.video_file.write_all(&pkt.payload);
+                    } else {
+                    ctx.video_file.write_all(&data[8..]);
+                    }
+                }
+                } else {
+                    ctx.video_file.write_all(&pkt.payload);
+                }
+                ()
+            }
+            _ => (),
+           // m => {
+           //         info!(
+           //             "{} <yellow>{:?}</>: channel: <b>{:#04x}</> : {:x?}",
+           //             get_name(proxy_type),
+           //             m,
+           //             pkt.channel,
+           //             data,
+           //         );
+           //         () 
+           // }
+        }
+    }
 
     if pkt.channel != 0 {
         return Ok(false);
@@ -531,6 +601,13 @@ pub async fn pkt_modify_hook(
                     get_name(proxy_type),
                     ctx.audio_channels
                 );
+            }
+            for svc in msg
+                .services
+                .iter()
+                .filter(|svc| !svc.media_sink_service.video_configs.is_empty())
+            {
+                ctx.video_channels.push(svc.id() as u8);
             }
 
             // save sensor channel in context
@@ -1024,6 +1101,8 @@ pub async fn proxy<A: Endpoint<A> + 'static>(
         sensor_channel: None,
         nav_channel: None,
         audio_channels: vec![],
+        video_channels: vec![],
+        video_file: File::create("video.bin")?,
         ev_tx,
     };
     loop {
