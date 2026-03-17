@@ -50,6 +50,7 @@ use crate::mitm::Packet;
 use crate::mitm::ProxyType;
 use crate::usb_stream;
 use crate::usb_stream::{UsbStreamRead, UsbStreamWrite};
+use crate::video::spawn_video_task;
 
 // tokio_uring::fs::File and tokio_uring::net::TcpStream are using different
 // read and write calls:
@@ -451,6 +452,9 @@ pub async fn io_loop(
         let (txr_hu, rxr_md): (Sender<Packet>, Receiver<Packet>) = mpsc::channel(10);
         let (txr_md, rxr_hu): (Sender<Packet>, Receiver<Packet>) = mpsc::channel(10);
 
+        #[allow(unused_variables)]
+        let (video_handler, video_tx, video_rx) = spawn_video_task();
+
         // selecting I/O device for reading and writing
         // and creating desired objects for proxy functions
         let hu_r;
@@ -508,6 +512,8 @@ pub async fn io_loop(
             shared_config.clone(),
             sensor_channel.clone(),
             ev_tx.clone(),
+            video_tx.clone(),
+            Some(video_rx),
         ));
         from_stream = tokio_uring::spawn(proxy(
             ProxyType::MobileDevice,
@@ -519,6 +525,8 @@ pub async fn io_loop(
             shared_config.clone(),
             sensor_channel.clone(),
             ev_tx.clone(),
+            video_tx.clone(),
+            None,
         ));
 
         // Thread for monitoring transfer
@@ -599,5 +607,7 @@ pub async fn io_loop(
     #[allow(unreachable_code)]
     // terminate ev client handler
     ev_tx.send(EvTaskCommand::Terminate).await?;
+//    video_tx.send(VideoTaskCommand::TerminateTask).await?;
     client_handler.await?;
+//    video_handler.await?;
 }

@@ -198,6 +198,10 @@
         "waze_lht_workaround": {
           "typ": "boolean",
           "description": "Enable a Waze workaround for LHT (Left-Hand Traffic) countries by swapping U_TURN_LEFT with U_TURN_RIGHT in navigation and HUD."
+        },
+        "video_process": {
+          "typ": "string",
+          "description": "Path to script executed to transcode video"
         }
       }
     },

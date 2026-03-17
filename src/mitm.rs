@@ -4,7 +4,6 @@ use openssl::ssl::{ErrorCode, Ssl, SslContextBuilder, SslFiletype, SslMethod};
 use simplelog::*;
 use std::collections::VecDeque;
 use std::fmt;
-use std::fs::File;
 use std::io::{Read, Write};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -38,6 +37,7 @@ use crate::ev::EvTaskCommand;
 use crate::io_uring::Endpoint;
 use crate::io_uring::IoDevice;
 use crate::io_uring::BUFFER_LEN;
+use crate::video::VideoTaskCommand;
 
 // module name for logging engine
 fn get_name(proxy_type: ProxyType) -> String {
@@ -72,8 +72,9 @@ pub struct ModifyContext {
     nav_channel: Option<u8>,
     audio_channels: Vec<u8>,
     video_channels: Vec<u8>,
-    video_file: File,
+    video_fragment: bool,
     ev_tx: Sender<EvTaskCommand>,
+    video_tx: Sender<VideoTaskCommand>,
 }
 
 #[derive(PartialEq, Copy, Clone, Debug)]
@@ -275,6 +276,13 @@ pub async fn pkt_debug(
     Ok(())
 }
 
+#[derive(PartialEq, Copy, Clone, Debug)]
+pub enum PacketAction {
+    NoModified,
+    Modified,
+    DontSend,
+}
+
 /// packet modification hook
 pub async fn pkt_modify_hook(
     proxy_type: ProxyType,
@@ -283,10 +291,10 @@ pub async fn pkt_modify_hook(
     sensor_channel: Arc<tokio::sync::Mutex<Option<u8>>>,
     cfg: &AppConfig,
     config: &mut SharedConfig,
-) -> Result<bool> {
+) -> Result<PacketAction> {
     // if for some reason we have too small packet, bail out
     if pkt.payload.len() < 2 {
-        return Ok(false);
+        return Ok(PacketAction::NoModified);
     }
 
     // message_id is the first 2 bytes of payload
@@ -327,7 +335,7 @@ pub async fn pkt_modify_hook(
                             }
 
                             // return true => send own reply without processing
-                            return Ok(true);
+                            return Ok(PacketAction::Modified);
                         }
                     }
                 }
@@ -352,7 +360,7 @@ pub async fn pkt_modify_hook(
                 _ => (),
             }
             // end sensors processing
-            return Ok(false);
+            return Ok(PacketAction::NoModified);
         }
     }
 
@@ -382,11 +390,11 @@ pub async fn pkt_modify_hook(
                     // inserting 2 bytes of message_id at the beginning
                     pkt.payload.insert(0, (message_id >> 8) as u8);
                     pkt.payload.insert(1, (message_id & 0xff) as u8);
-                    return Ok(false);
+                    return Ok(PacketAction::NoModified);
                 }
             }
             // end navigation service processing
-            return Ok(false);
+            return Ok(PacketAction::NoModified);
         }
     }
 
@@ -418,10 +426,10 @@ pub async fn pkt_modify_hook(
                     // inserting 2 bytes of message_id at the beginning
                     pkt.payload.insert(0, (message_id >> 8) as u8);
                     pkt.payload.insert(1, (message_id & 0xff) as u8);
-                    return Ok(false);
+                    return Ok(PacketAction::NoModified);
                 }
                 // end processing
-                return Ok(false);
+                return Ok(PacketAction::NoModified);
             }
             _ => (),
         }
@@ -429,6 +437,15 @@ pub async fn pkt_modify_hook(
     if ctx.video_channels.contains(&pkt.channel)
         && proxy_type == ProxyType::HeadUnit
     {
+        if ctx.video_fragment {
+            if (pkt.flags & 0x2) == 0x2 {
+                ctx.video_fragment = false;
+            }
+            ctx.video_tx
+                .send(VideoTaskCommand::DataContinue(pkt.payload.clone()))
+                .await?;
+            return Ok(PacketAction::DontSend);
+        }
         match protos::MediaMessageId::from_i32(message_id).unwrap_or(MEDIA_MESSAGE_DATA) {
             m @ MEDIA_MESSAGE_START => {
                     info!(
@@ -437,7 +454,12 @@ pub async fn pkt_modify_hook(
                         m,
                         pkt.channel,
                     );
-                    return Ok(false);
+                    if let Some(path) = &cfg.video_process {
+                        ctx.video_tx
+                            .send(VideoTaskCommand::Start(pkt.channel, path.to_string()))
+                            .await?;
+                    }
+                    return Ok(PacketAction::NoModified);
             }
             m @ MEDIA_MESSAGE_STOP => {
                     info!(
@@ -446,7 +468,10 @@ pub async fn pkt_modify_hook(
                         m,
                         pkt.channel,
                     );
-                    return Ok(false);
+                    ctx.video_tx
+                        .send(VideoTaskCommand::Stop)
+                        .await?;
+                    return Ok(PacketAction::NoModified);
             }
             m @ MEDIA_MESSAGE_CODEC_CONFIG => {
                     info!(
@@ -455,30 +480,25 @@ pub async fn pkt_modify_hook(
                         m,
                         pkt.channel,
                     );
-                ctx.video_file.write_all(data);
-                ()
+                    // into Vec ?
+                    ctx.video_tx
+                        .send(VideoTaskCommand::CodecConfig(data.to_vec()))
+                        .await?;
+                    return Ok(PacketAction::DontSend);
+                //ctx.video_file.write_all(data)?;
             }
-            m @ MEDIA_MESSAGE_DATA => {
-                if (pkt.flags & 0x1) == 0x1 {
-                if data.len() > 12 {
-                    if data[8] != 0 && data [9] != 0 && data[10] != 0 && data[11] != 1 {
-                   // info!(
-                   //     "{} <yellow>{:?}</> ({}): no nl for chanel: <b>{:#04x}</> : {:x?}",
-                   //     get_name(proxy_type),
-                   //     m,
-                   //     message_id,
-                   //     pkt.channel,
-                   //     data,
-                   // );
-                    ctx.video_file.write_all(&pkt.payload);
-                    } else {
-                    ctx.video_file.write_all(&data[8..]);
+            _m @ MEDIA_MESSAGE_DATA => {
+                if data.len() > 8 {
+                    if (pkt.flags & 0x2) == 0x0 {
+                        ctx.video_fragment = true;
                     }
+                    ctx.video_tx
+                        .send(VideoTaskCommand::Data(u64::from_be_bytes(data[0..8].try_into().unwrap()), data[8..].to_vec()))
+                        .await?;
+                    //ctx.video_file.write_all(&data[8..])?;
+                    return Ok(PacketAction::DontSend);
                 }
-                } else {
-                    ctx.video_file.write_all(&pkt.payload);
-                }
-                ()
+                return Ok(PacketAction::NoModified);
             }
             _ => (),
            // m => {
@@ -495,7 +515,7 @@ pub async fn pkt_modify_hook(
     }
 
     if pkt.channel != 0 {
-        return Ok(false);
+        return Ok(PacketAction::NoModified);
     }
     // trying to obtain an Enum from message_id
     let control = protos::ControlMessageType::from_i32(message_id);
@@ -522,7 +542,7 @@ pub async fn pkt_modify_hook(
         MESSAGE_SERVICE_DISCOVERY_RESPONSE => {
             // rewrite HeadUnit message only, exit if it is MobileDevice
             if proxy_type == ProxyType::MobileDevice {
-                return Ok(false);
+                return Ok(PacketAction::NoModified);
             }
             let mut msg = match ServiceDiscoveryResponse::parse_from_bytes(data) {
                 Err(e) => {
@@ -531,7 +551,7 @@ pub async fn pkt_modify_hook(
                         get_name(proxy_type),
                         e
                     );
-                    return Ok(false);
+                    return Ok(PacketAction::NoModified);
                 }
                 Ok(msg) => msg,
             };
@@ -753,10 +773,10 @@ pub async fn pkt_modify_hook(
             pkt.payload.insert(0, (message_id >> 8) as u8);
             pkt.payload.insert(1, (message_id & 0xff) as u8);
         }
-        _ => return Ok(false),
+        _ => return Ok(PacketAction::NoModified),
     };
 
-    Ok(false)
+    Ok(PacketAction::NoModified)
 }
 
 /// encapsulates SSL data into Packet
@@ -951,6 +971,8 @@ pub async fn proxy<A: Endpoint<A> + 'static>(
     mut config: SharedConfig,
     sensor_channel: Arc<tokio::sync::Mutex<Option<u8>>>,
     ev_tx: Sender<EvTaskCommand>,
+    video_tx: Sender<VideoTaskCommand>,
+    mut video_rx: Option<Receiver<Packet>>,
 ) -> Result<()> {
     let cfg = config.read().await.clone();
     let passthrough = !cfg.mitm;
@@ -1102,8 +1124,9 @@ pub async fn proxy<A: Endpoint<A> + 'static>(
         nav_channel: None,
         audio_channels: vec![],
         video_channels: vec![],
-        video_file: File::create("video.bin")?,
+        video_fragment: false,
         ev_tx,
+        video_tx,
     };
     loop {
         tokio::select! {
@@ -1126,22 +1149,26 @@ pub async fn proxy<A: Endpoint<A> + 'static>(
             )
             .await;
 
-            if handled {
-                debug!(
-                    "{} pkt_modify_hook: message has been handled, sending reply packet only...",
-                    get_name(proxy_type)
-                );
-                tx.send(pkt).await?;
-            } else {
-                pkt.encrypt_payload(&mut mem_buf, &mut server).await?;
-                let _ = pkt_debug(proxy_type, HexdumpLevel::RawOutput, hex_requested, &pkt).await;
-                pkt.transmit(&mut device)
-                    .await
-                    .with_context(|| format!("proxy/{}: transmit failed", get_name(proxy_type)))?;
+            match handled {
+                PacketAction::Modified => {
+                    debug!(
+                        "{} pkt_modify_hook: message has been handled, sending reply packet only...",
+                        get_name(proxy_type)
+                    );
+                    tx.send(pkt).await?;
+                }
+                PacketAction::NoModified => {
+                    pkt.encrypt_payload(&mut mem_buf, &mut server).await?;
+                    let _ = pkt_debug(proxy_type, HexdumpLevel::RawOutput, hex_requested, &pkt).await;
+                    pkt.transmit(&mut device)
+                        .await
+                        .with_context(|| format!("proxy/{}: transmit failed", get_name(proxy_type)))?;
 
-                // Increment byte counters for statistics
-                // fixme: compute final_len for precise stats
-                bytes_written.fetch_add(HEADER_LENGTH + pkt.payload.len(), Ordering::Relaxed);
+                    // Increment byte counters for statistics
+                    // fixme: compute final_len for precise stats
+                    bytes_written.fetch_add(HEADER_LENGTH + pkt.payload.len(), Ordering::Relaxed);
+                }
+                PacketAction::DontSend => (),
             }
         }
 
@@ -1170,6 +1197,20 @@ pub async fn proxy<A: Endpoint<A> + 'static>(
                 }
                 Err(e) => error!("decrypt_payload: {:?}", e),
             }
+        }
+
+        // Handle data from ffmpeg, it shoud be done only on HU side
+        Some(mut pkt) = async { video_rx.as_mut().unwrap().recv().await }, if video_rx.is_some() => {
+            // Act like it is a no modified packet from the MD
+            pkt.encrypt_payload(&mut mem_buf, &mut server).await?;
+            let _ = pkt_debug(proxy_type, HexdumpLevel::RawOutput, hex_requested, &pkt).await;
+            pkt.transmit(&mut device)
+                .await
+                .with_context(|| format!("proxy/{}: transmit failed", get_name(proxy_type)))?;
+
+            // Increment byte counters for statistics
+            // fixme: compute final_len for precise stats
+            bytes_written.fetch_add(HEADER_LENGTH + pkt.payload.len(), Ordering::Relaxed);
         }
         }
     }

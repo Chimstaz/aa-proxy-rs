@@ -120,6 +120,8 @@ pub struct AppConfig {
     pub stop_on_disconnect: bool,
     pub waze_lht_workaround: bool,
     #[serde(default, deserialize_with = "empty_string_as_none")]
+    pub video_process: Option<String>,
+    #[serde(default, deserialize_with = "empty_string_as_none")]
     pub ev_battery_logger: Option<String>,
     pub ev_connector_types: EvConnectorTypes,
     pub enable_ssh: bool,
@@ -255,6 +257,7 @@ impl Default for AppConfig {
             change_usb_order: false,
             stop_on_disconnect: false,
             waze_lht_workaround: false,
+            video_process: None,
             ev_battery_logger: None,
             action_requested: None,
             ev_connector_types: EvConnectorTypes::default(),
