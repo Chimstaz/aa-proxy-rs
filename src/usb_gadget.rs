@@ -63,6 +63,7 @@ pub fn write_data(output_path: &Path, data: &[u8]) -> io::Result<()> {
 
 pub struct UsbGadgetState {
     configfs_path: PathBuf,
+    driver_path: PathBuf,
     udc_name: String,
     legacy: bool,
     udc: Option<String>,
@@ -72,6 +73,7 @@ impl UsbGadgetState {
     pub fn new(legacy: bool, udc: Option<String>) -> UsbGadgetState {
         let mut state = UsbGadgetState {
             configfs_path: PathBuf::from("/sys/kernel/config/usb_gadget"),
+            driver_path: PathBuf::from("/sys/bus/platform/drivers/dwc2"),
             udc_name: String::new(),
             legacy,
             udc,
@@ -110,6 +112,9 @@ impl UsbGadgetState {
         self.disable(ACCESSORY_GADGET_NAME)?;
         info!("{} 🔌 USB Manager: Disabled all USB gadgets", NAME);
 
+        self.control_driver(false)?;
+        info!("{} 🔌 USB Manager: Disabled USB dirver", NAME);
+
         Ok(())
     }
 
@@ -117,6 +122,16 @@ impl UsbGadgetState {
         &mut self,
         accessory_started: Arc<tokio::sync::Notify>,
     ) {
+        if let Err(e) = self.control_driver(true) {
+            error!(
+                "{} 🔌 USB Manager: failed to enable driver: {e}",
+                NAME
+            );
+        } else {
+            info!("{} 🔌 USB Manager: Enabled USB dirver", NAME);
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+
         if self.legacy {
             const PER_TRY_TIMEOUT: Duration = Duration::from_secs(6);
             const COOLDOWN_MS: u64 = 100;
@@ -176,6 +191,20 @@ impl UsbGadgetState {
             return Ok(Some(udc));
         }
         return Ok(None);
+    }
+
+    fn control_driver(&mut self, enable: bool) -> io::Result<()> {
+        if !self.driver_path.exists() {
+            return Err(io::Error::new(
+                io::ErrorKind::Other,
+                "Driver path does not exist",
+            ));
+        }
+
+        let control_path = self.driver_path.join(if enable {"bind"} else {"unbind"});
+        write_data(control_path.as_path(), self.udc_name.as_bytes())?;
+
+        Ok(())
     }
 
     fn enable(&mut self, gadget_name: &str) -> io::Result<()> {
