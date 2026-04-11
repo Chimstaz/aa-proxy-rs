@@ -602,6 +602,10 @@ pub async fn io_loop(
         let action = shared_config.read().await.action_requested.clone();
         // stream(s) closed, notify main loop to restart
         let _ = need_restart.send(action);
+
+        info!("{} 🔁 Rebooting now!", NAME);
+        let _ = Command::new("/sbin/reboot").spawn();
+        tokio::time::sleep(std::time::Duration::from_secs(60)).await;
     }
 
     #[allow(unreachable_code)]
